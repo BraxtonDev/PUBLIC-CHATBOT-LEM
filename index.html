@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LEM</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e8eaf0; --muted:#8b93a7; --accent:#6ea8fe; --user:#25324a; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .5px; }
+  header .sub { color: var(--muted); font-size: 13px; flex: 1; }
+  button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; font: inherit; font-size: 14px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  #log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: min(720px, 88%); padding: 9px 13px; border-radius: 12px; white-space: pre-wrap; word-wrap: break-word; border: 1px solid var(--line); background: var(--panel); }
+  .msg.user { align-self: flex-end; background: var(--user); border-color: #34456a; }
+  .msg.lem { align-self: flex-start; }
+  .msg.note { align-self: center; color: var(--muted); font-size: 13px; background: transparent; border: none; text-align: center; }
+  #loader { margin: 16px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+  #bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  #bar div { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+  form { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); background: var(--panel); }
+  input[type=text] { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font: inherit; }
+  input[type=text]:focus { outline: none; border-color: var(--accent); }
+  details { padding: 0 16px 8px; background: var(--panel); color: var(--muted); font-size: 13px; }
+  details summary { cursor: pointer; padding: 6px 0; }
+  details label { display: inline-flex; align-items: center; gap: 6px; margin-right: 16px; }
+  details input { width: 70px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LEM</h1>
+  <div class="sub" id="sub">small chatbot running in your browser</div>
+  <button id="reset" type="button">New chat</button>
+</header>
+<div id="loader"><div id="loadText">Starting...</div><div id="bar"><div></div></div></div>
+<div id="log"></div>
+<details>
+  <summary>Settings</summary>
+  <label>Temperature <input id="temperature" type="number" step="0.05" min="0.05" max="1.5" value="0.3"></label>
+  <label>Top-k <input id="topK" type="number" step="1" min="1" max="100" value="10"></label>
+  <label>Max tokens <input id="maxNew" type="number" step="10" min="10" max="300" value="160"></label>
+</details>
+<form id="form">
+  <input id="input" type="text" placeholder="Message LEM" autocomplete="off" disabled>
+  <button id="send" type="submit" disabled>Send</button>
+  <button id="stop" type="button" style="display:none">Stop</button>
+</form>
+<script>
+// CONFIG ----
+// Leave empty when this page is hosted next to the other files (GitHub Pages).
+// The local launcher sets it to the full GitHub Pages address, ending in a slash.
+const BASE_URL = "";
+const MODEL_FILE = "lem_int8.onnx";
+// ------
+
+const $ = (id) => document.getElementById(id);
+const log = $("log"), input = $("input"), send = $("send"), stopBtn = $("stop");
+let worker = null, busy = false, nextId = 1, current = null;
+
+function addMessage(kind, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + kind;
+  el.textContent = text;
+  log.appendChild(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+function setBusy(value) {
+  busy = value;
+  send.disabled = value;
+  input.disabled = value;
+  stopBtn.style.display = value ? "" : "none";
+  send.style.display = value ? "none" : "";
+  if (!value) input.focus();
+}
+
+function mb(n) { return (n / 1048576).toFixed(1) + " MB"; }
+
+async function start() {
+  let base;
+  try {
+    if (BASE_URL) base = new URL(BASE_URL, location.href).href;
+    else if (location.protocol === "file:") throw new Error("Open the launcher file that has the GitHub Pages address filled in.");
+    else base = new URL("./", location.href).href;
+    const code = await (await fetch(base + "lem_worker.js")).text();
+    worker = new Worker(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+  } catch (e) {
+    $("loadText").textContent = "Could not start: " + e.message;
+    return;
+  }
+  worker.onmessage = (event) => {
+    const m = event.data;
+    if (m.type === "status") $("loadText").textContent = m.text;
+    else if (m.type === "progress") {
+      $("loadText").textContent = "Downloading model " + mb(m.loaded) + (m.total ? " / " + mb(m.total) : "");
+      if (m.total) $("bar").firstElementChild.style.width = (100 * m.loaded / m.total) + "%";
+    } else if (m.type === "ready") {
+      $("loader").remove();
+      addMessage("note", "LEM is a small model made from scratch. It is often wrong and has no memory beyond this chat.");
+      setBusy(false);
+    } else if (m.type === "partial" && current) {
+      current.textContent = m.text || "...";
+      log.scrollTop = log.scrollHeight;
+    } else if (m.type === "done" && current) {
+      current.textContent = m.text || "(no answer)";
+      current = null;
+      setBusy(false);
+    } else if (m.type === "error") {
+      if (current) { current.textContent = "Error: " + m.message; current = null; setBusy(false); }
+      else $("loadText") && ($("loadText").textContent = "Error: " + m.message);
+    }
+  };
+  worker.postMessage({ type: "init", base, modelFile: MODEL_FILE });
+}
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = input.value.trim();
+  if (!text || busy || !worker) return;
+  input.value = "";
+  addMessage("user", text);
+  current = addMessage("lem", "...");
+  setBusy(true);
+  worker.postMessage({
+    type: "ask", id: nextId++, text,
+    options: {
+      temperature: Number($("temperature").value) || 0.3,
+      topK: Number($("topK").value) || 10,
+      maxNewTokens: Number($("maxNew").value) || 160,
+    },
+  });
+});
+
+stopBtn.addEventListener("click", () => worker && worker.postMessage({ type: "stop" }));
+
+$("reset").addEventListener("click", () => {
+  if (!worker || busy) return;
+  worker.postMessage({ type: "reset" });
+  log.innerHTML = "";
+  addMessage("note", "New chat started.");
+});
+
+start();
+</script>
+</body>
+</html>
